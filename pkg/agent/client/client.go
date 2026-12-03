@@ -83,6 +83,25 @@ type X509SVID struct {
 	ExpiresAt int64
 }
 
+// X509SVIDResult is the outcome of minting an X.509-SVID for a single
+// registration entry. SVID is set on success and Err is set on failure.
+type X509SVIDResult struct {
+	SVID *X509SVID
+	Err  error
+}
+
+// X509SVIDResultClient is implemented by clients that can report per-entry
+// X.509-SVID minting results. It is optional so that existing client
+// implementations and older agents remain compatible.
+type X509SVIDResultClient interface {
+	NewX509SVIDsWithResults(ctx context.Context, csrs map[string][]byte) (map[string]*X509SVIDResult, error)
+}
+
+// X509SVIDBatchClient is an alias for X509SVIDResultClient.
+type X509SVIDBatchClient = X509SVIDResultClient
+
+var _ X509SVIDResultClient = (*client)(nil)
+
 type JWTSVID struct {
 	Token     string
 	IssuedAt  time.Time
@@ -282,44 +301,60 @@ func (c *client) PostStatus(ctx context.Context, agentVersion string) error {
 }
 
 func (c *client) NewX509SVIDs(ctx context.Context, csrs map[string][]byte) (map[string]*X509SVID, error) {
+	results, err := c.NewX509SVIDsWithResults(ctx, csrs)
+	if err != nil {
+		return nil, err
+	}
+
+	svids := make(map[string]*X509SVID, len(results))
+	for entryID, result := range results {
+		if result.SVID != nil {
+			svids[entryID] = result.SVID
+		}
+	}
+	return svids, nil
+}
+
+// NewX509SVIDsWithResults mints X.509-SVIDs for the provided CSRs and returns
+// a result for every entry, including the per-entry failure status. Unlike
+// NewX509SVIDs, callers can use this to keep failures isolated from successful
+// entries and report why a given entry could not be rotated.
+func (c *client) NewX509SVIDsWithResults(ctx context.Context, csrs map[string][]byte) (map[string]*X509SVIDResult, error) {
 	c.c.RotMtx.RLock()
 	defer c.c.RotMtx.RUnlock()
 
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 
-	svids := make(map[string]*X509SVID)
-	var params []*svidv1.NewX509SVIDParams
-	for entryID, csr := range csrs {
+	entryIDs := make([]string, 0, len(csrs))
+	for entryID := range csrs {
+		entryIDs = append(entryIDs, entryID)
+	}
+	sort.Strings(entryIDs)
+
+	params := make([]*svidv1.NewX509SVIDParams, 0, len(csrs))
+	for _, entryID := range entryIDs {
 		params = append(params, &svidv1.NewX509SVIDParams{
 			EntryId: entryID,
-			Csr:     csr,
+			Csr:     csrs[entryID],
 		})
 	}
 
-	protoSVIDs, err := c.fetchSVIDs(ctx, params)
+	protoResults, err := c.fetchSVIDResults(ctx, params)
 	if err != nil {
 		return nil, err
 	}
 
-	for i, s := range protoSVIDs {
-		entryID := params[i].EntryId
-		if s == nil {
-			c.c.Log.WithField(telemetry.RegistrationID, entryID).Debug("Entry not found")
-			continue
+	results := make(map[string]*X509SVIDResult, len(params))
+	for i, param := range params {
+		var protoResult *svidv1.BatchNewX509SVIDResponse_Result
+		if i < len(protoResults) {
+			protoResult = protoResults[i]
 		}
-		var certChain []byte
-		for _, cert := range s.CertChain {
-			certChain = append(certChain, cert...)
-		}
-
-		svids[entryID] = &X509SVID{
-			CertChain: certChain,
-			ExpiresAt: s.ExpiresAt,
-		}
+		results[param.EntryId] = newX509SVIDResult(c.c.Log, param.EntryId, protoResult)
 	}
 
-	return svids, nil
+	return results, nil
 }
 
 func (c *client) NewJWTSVID(ctx context.Context, entryID string, audience []string, hasCacheHit bool) (*JWTSVID, spiffeid.ID, error) {
@@ -764,7 +799,7 @@ func (c *client) fetchFederatedBundle(ctx context.Context, bundleClient bundlev1
 	}
 }
 
-func (c *client) fetchSVIDs(ctx context.Context, params []*svidv1.NewX509SVIDParams) ([]*types.X509SVID, error) {
+func (c *client) fetchSVIDResults(ctx context.Context, params []*svidv1.NewX509SVIDParams) ([]*svidv1.BatchNewX509SVIDResponse_Result, error) {
 	svidClient, connection, err := c.newSVIDClient()
 	if err != nil {
 		return nil, err
@@ -780,21 +815,50 @@ func (c *client) fetchSVIDs(ctx context.Context, params []*svidv1.NewX509SVIDPar
 		return nil, fmt.Errorf("failed to batch new X509 SVID(s): %w", err)
 	}
 
-	okStatus := int32(codes.OK)
-	var svids []*types.X509SVID
-	for i, r := range resp.Results {
-		if r.Status.Code != okStatus {
-			c.c.Log.WithFields(logrus.Fields{
-				telemetry.RegistrationID: params[i].EntryId,
-				telemetry.Status:         r.Status.Code,
-				telemetry.Error:          r.Status.Message,
-			}).Warn("Failed to mint X509 SVID")
-		}
+	return resp.Results, nil
+}
 
-		svids = append(svids, r.Svid)
+func newX509SVIDResult(log logrus.FieldLogger, entryID string, result *svidv1.BatchNewX509SVIDResponse_Result) *X509SVIDResult {
+	log = log.WithField(telemetry.RegistrationID, entryID)
+
+	switch {
+	case result == nil:
+		err := status.Error(codes.Internal, "server returned no result for entry")
+		log.WithError(err).Warn("Failed to mint X509 SVID")
+		return &X509SVIDResult{Err: err}
+	case result.Status == nil:
+		err := status.Error(codes.Internal, "server returned a result without status")
+		log.WithError(err).Warn("Failed to mint X509 SVID")
+		return &X509SVIDResult{Err: err}
+	case result.Status.Code != int32(codes.OK):
+		err := status.Error(codes.Code(result.Status.Code), result.Status.Message)
+		log.WithFields(logrus.Fields{
+			telemetry.Status: result.Status.Code,
+			telemetry.Error:  result.Status.Message,
+		}).Warn("Failed to mint X509 SVID")
+		return &X509SVIDResult{Err: err}
+	case result.Svid == nil:
+		err := status.Error(codes.Internal, "X509SVID response missing SVID")
+		log.WithError(err).Warn("Failed to mint X509 SVID")
+		return &X509SVIDResult{Err: err}
 	}
 
-	return svids, nil
+	var certChain []byte
+	for _, cert := range result.Svid.CertChain {
+		certChain = append(certChain, cert...)
+	}
+	if len(certChain) == 0 {
+		err := status.Error(codes.Internal, "X509SVID response has an empty certificate chain")
+		log.WithError(err).Warn("Failed to mint X509 SVID")
+		return &X509SVIDResult{Err: err}
+	}
+
+	return &X509SVIDResult{
+		SVID: &X509SVID{
+			CertChain: certChain,
+			ExpiresAt: result.Svid.ExpiresAt,
+		},
+	}
 }
 
 func (c *client) fetchWITSVIDs(ctx context.Context, params []*svidv1.NewWITSVIDParams) ([]*types.WITSVID, error) {

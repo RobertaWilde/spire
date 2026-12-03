@@ -185,6 +185,10 @@ type manager struct {
 	// processedTaintedJWTAuthorities holds all the already processed tainted JWT Authorities
 	// to prevent processing them again.
 	processedTaintedJWTAuthorities map[string]struct{}
+
+	// rotationFailures holds the latest SVID rotation failure for each entry.
+	// It is protected by mtx.
+	rotationFailures map[string]SVIDRotationFailure
 }
 
 func newSynchronizeBackoff(clk clock.Clock, syncInterval time.Duration, c *SyncRetryBackoffConfig) backoff.BackOff {
@@ -216,6 +220,7 @@ func (m *manager) Initialize(ctx context.Context) error {
 	m.witSizeLimitedBackoff = backoff.NewSizeLimitedBackOff(limits.SignLimitPerIP)
 	m.syncedEntries = make(map[string]*common.RegistrationEntry)
 	m.syncedBundles = make(map[string]*common.Bundle)
+	m.rotationFailures = make(map[string]SVIDRotationFailure)
 
 	// Post agent status with version information to the server
 	if err := m.client.PostStatus(ctx, version.Version()); err != nil {

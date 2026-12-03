@@ -193,35 +193,128 @@ func (m *manager) updateX509SVIDs(ctx context.Context, log logrus.FieldLogger, c
 	defer m.updateSVIDMu.Unlock()
 
 	staleEntries := c.GetStaleEntries()
-	if len(staleEntries) > 0 {
-		var csrs []csrRequest
-		sizeLimit := m.csrSizeLimitedBackoff.NextBackOff()
-		log.WithFields(logrus.Fields{
-			telemetry.Count: len(staleEntries),
-			telemetry.Limit: sizeLimit,
-		}).Debug("Renewing stale entries")
-
-		for _, entry := range staleEntries {
-			// we've exceeded the CSR limit, don't make any more CSRs
-			if len(csrs) >= sizeLimit {
-				break
-			}
-
-			csrs = append(csrs, csrRequest{
-				EntryID:              entry.Entry.EntryId,
-				SpiffeID:             entry.Entry.SpiffeId,
-				CurrentSVIDExpiresAt: entry.SVIDExpiresAt,
-			})
-		}
-
-		svids, err := m.fetchX509SVIDs(ctx, csrs)
-		if err != nil {
-			return err
-		}
-		// the values in `update` now belong to the cache. DO NOT MODIFY.
-		c.UpdateX509SVIDs(svids)
+	if len(staleEntries) == 0 {
+		return nil
 	}
+
+	var csrs []csrRequest
+	sizeLimit := m.csrSizeLimitedBackoff.NextBackOff()
+	log.WithFields(logrus.Fields{
+		telemetry.Count: len(staleEntries),
+		telemetry.Limit: sizeLimit,
+	}).Debug("Renewing stale entries")
+
+	for _, entry := range staleEntries {
+		// we've exceeded the CSR limit, don't make any more CSRs
+		if len(csrs) >= sizeLimit {
+			break
+		}
+
+		csrs = append(csrs, csrRequest{
+			EntryID:              entry.Entry.EntryId,
+			SpiffeID:             entry.Entry.SpiffeId,
+			CurrentSVIDExpiresAt: entry.SVIDExpiresAt,
+		})
+	}
+	if len(csrs) == 0 {
+		return nil
+	}
+
+	result, err := m.fetchX509SVIDs(ctx, csrs)
+	if err != nil {
+		// A batch-level failure can still be caused by a single bad entry.
+		// Fall back to individual requests so healthy entries can rotate.
+		retried := m.retryFailedX509SVIDs(ctx, failuresForRequests(csrs, err))
+		if len(retried.SVIDs) > 0 {
+			// the values in `retried.SVIDs` now belong to the cache. DO NOT MODIFY.
+			c.UpdateX509SVIDs(retried.SVIDs)
+			m.clearRotationFailures(retried.SVIDs)
+			m.setRotationFailures(log, retried.Failures)
+			return nil
+		}
+
+		m.setRotationFailures(log, retried.Failures)
+		return err
+	}
+
+	// Update successful SVIDs immediately. Failed entries remain stale in the
+	// cache and are retried individually below.
+	if len(result.SVIDs) > 0 {
+		// the values in `result.SVIDs` now belong to the cache. DO NOT MODIFY.
+		c.UpdateX509SVIDs(result.SVIDs)
+		m.clearRotationFailures(result.SVIDs)
+	}
+
+	retried := m.retryFailedX509SVIDs(ctx, result.Failures)
+	if len(retried.SVIDs) > 0 {
+		// the values in `retried.SVIDs` now belong to the cache. DO NOT MODIFY.
+		c.UpdateX509SVIDs(retried.SVIDs)
+		m.clearRotationFailures(retried.SVIDs)
+	}
+	m.setRotationFailures(log, retried.Failures)
+
 	return nil
+}
+
+type x509SVIDFetchResult struct {
+	SVIDs    map[string]*cache.X509SVID
+	Failures []x509SVIDFetchFailure
+}
+
+type x509SVIDFetchFailure struct {
+	Request csrRequest
+	Err     error
+}
+
+func failuresForRequests(csrs []csrRequest, err error) []x509SVIDFetchFailure {
+	failures := make([]x509SVIDFetchFailure, 0, len(csrs))
+	for _, csr := range csrs {
+		failures = append(failures, x509SVIDFetchFailure{
+			Request: csr,
+			Err:     err,
+		})
+	}
+	return failures
+}
+
+// retryFailedX509SVIDs retries each failed entry with its own request. This
+// prevents one entry from affecting the others and produces an independent
+// status for every entry.
+func (m *manager) retryFailedX509SVIDs(ctx context.Context, failures []x509SVIDFetchFailure) *x509SVIDFetchResult {
+	result := &x509SVIDFetchResult{
+		SVIDs: make(map[string]*cache.X509SVID),
+	}
+	if len(failures) == 0 {
+		return result
+	}
+
+	finalFailures := make(map[string]x509SVIDFetchFailure, len(failures))
+	for _, failure := range failures {
+		entryID := failure.Request.EntryID
+		retryResult, err := m.fetchX509SVIDs(ctx, []csrRequest{failure.Request})
+		switch {
+		case err != nil:
+			finalFailures[entryID] = x509SVIDFetchFailure{
+				Request: failure.Request,
+				Err:     err,
+			}
+		case retryResult.SVIDs[entryID] != nil:
+			result.SVIDs[entryID] = retryResult.SVIDs[entryID]
+			delete(finalFailures, entryID)
+		case len(retryResult.Failures) > 0:
+			finalFailures[entryID] = retryResult.Failures[0]
+		default:
+			finalFailures[entryID] = x509SVIDFetchFailure{
+				Request: failure.Request,
+				Err:     errors.New("server returned no result during SVID rotation retry"),
+			}
+		}
+	}
+
+	for _, failure := range finalFailures {
+		result.Failures = append(result.Failures, failure)
+	}
+	return result
 }
 
 func (m *manager) updateWITSVIDCacheEntries(update *cache.UpdateEntries, log logrus.FieldLogger) {
@@ -335,7 +428,7 @@ func (m *manager) fetchWITSVIDs(ctx context.Context, staleEntries []*cache.Stale
 	return byEntryID, nil
 }
 
-func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[string]*cache.X509SVID, err error) {
+func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ *x509SVIDFetchResult, err error) {
 	// Put all the CSRs in an array to make just one call with all the CSRs.
 	counter := telemetry_agent.StartManagerFetchSVIDsUpdatesCall(m.c.Metrics)
 	defer counter.Done(&err)
@@ -345,9 +438,13 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 		}
 	}()
 
+	result := &x509SVIDFetchResult{
+		SVIDs: make(map[string]*cache.X509SVID),
+	}
 	csrsIn := make(map[string][]byte)
 
 	privateKeys := make(map[string]crypto.Signer, len(csrs))
+	requests := make(map[string]csrRequest, len(csrs))
 	for _, csr := range csrs {
 		log := m.c.Log.WithFields(logrus.Fields{
 			"spiffe_id": csr.SpiffeID,
@@ -371,50 +468,120 @@ func (m *manager) fetchX509SVIDs(ctx context.Context, csrs []csrRequest) (_ map[
 
 		spiffeID, err := spiffeid.FromString(csr.SpiffeID)
 		if err != nil {
-			return nil, err
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: csr,
+				Err:     fmt.Errorf("invalid SPIFFE ID for entry %q: %w", csr.EntryID, err),
+			})
+			continue
 		}
 		privateKey, csrBytes, err := newCSR(spiffeID, m.c.WorkloadKeyType)
 		if err != nil {
-			return nil, err
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: csr,
+				Err:     fmt.Errorf("failed to create CSR for entry %q: %w", csr.EntryID, err),
+			})
+			continue
 		}
 		privateKeys[csr.EntryID] = privateKey
 		csrsIn[csr.EntryID] = csrBytes
+		requests[csr.EntryID] = csr
 	}
 
-	svidsOut, err := m.client.NewX509SVIDs(ctx, csrsIn)
+	if len(csrsIn) == 0 {
+		return result, nil
+	}
+
+	resultsOut, err := m.fetchX509SVIDResults(ctx, csrsIn)
 	if err != nil {
 		// Reduce csr size for next invocation
 		m.csrSizeLimitedBackoff.Failure()
 		return nil, err
 	}
 
-	byEntryID := make(map[string]*cache.X509SVID, len(svidsOut))
-	for entryID, svid := range svidsOut {
-		privateKey, ok := privateKeys[entryID]
+	for entryID, privateKey := range privateKeys {
+		request := requests[entryID]
+		svidResult, ok := resultsOut[entryID]
 		if !ok {
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: request,
+				Err:     errors.New("server returned no result during SVID rotation"),
+			})
 			continue
 		}
-		chain, err := x509.ParseCertificates(svid.CertChain)
+		if svidResult.Err != nil {
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: request,
+				Err:     svidResult.Err,
+			})
+			continue
+		}
+		if svidResult.SVID == nil {
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: request,
+				Err:     errors.New("server returned an empty SVID result"),
+			})
+			continue
+		}
+
+		chain, err := x509.ParseCertificates(svidResult.SVID.CertChain)
 		if err != nil {
-			return nil, err
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: request,
+				Err:     fmt.Errorf("failed to parse X509-SVID for entry %q: %w", entryID, err),
+			})
+			continue
+		}
+		if len(chain) == 0 {
+			result.Failures = append(result.Failures, x509SVIDFetchFailure{
+				Request: request,
+				Err:     fmt.Errorf("X509-SVID for entry %q has an empty certificate chain", entryID),
+			})
+			continue
 		}
 
 		svidLifetime := chain[0].NotAfter.Sub(chain[0].NotBefore)
 		if m.c.RotationStrategy.ShouldFallbackX509DefaultRotation(svidLifetime) {
 			log := m.c.Log.WithFields(logrus.Fields{
-				"spiffe_id": chain[0].URIs[0].String(),
+				"spiffe_id": request.SpiffeID,
 				"entry_id":  entryID,
 			})
 			log.Warn("X509 SVID lifetime isn't long enough to guarantee the availability_target, falling back to the default rotation strategy")
 		}
 
-		byEntryID[entryID] = &cache.X509SVID{
+		result.SVIDs[entryID] = &cache.X509SVID{
 			Chain:      chain,
 			PrivateKey: privateKey,
 		}
 	}
 
-	return byEntryID, nil
+	return result, nil
+}
+
+func (m *manager) fetchX509SVIDResults(ctx context.Context, csrsIn map[string][]byte) (map[string]*client.X509SVIDResult, error) {
+	if batchClient, ok := m.client.(client.X509SVIDResultClient); ok {
+		return batchClient.NewX509SVIDsWithResults(ctx, csrsIn)
+	}
+
+	// Keep compatibility with older or test clients that only implement the
+	// original batch method. Per-entry failure details are not available in
+	// that case, but successful entries can still be isolated.
+	svidsOut, err := m.client.NewX509SVIDs(ctx, csrsIn)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make(map[string]*client.X509SVIDResult, len(csrsIn))
+	for entryID, svid := range svidsOut {
+		results[entryID] = &client.X509SVIDResult{SVID: svid}
+	}
+	for entryID := range csrsIn {
+		if _, ok := results[entryID]; !ok {
+			results[entryID] = &client.X509SVIDResult{
+				Err: errors.New("server returned no result during SVID rotation"),
+			}
+		}
+	}
+	return results, nil
 }
 
 // fetchEntries fetches entries that the agent is entitled to, divided in lists, one for regular entries and
@@ -473,15 +640,15 @@ func (m *manager) fetchEntries(ctx context.Context) (_ *cache.UpdateEntries, _ *
 	}
 
 	return &cache.UpdateEntries{
-		Bundles:             bundles,
-		RegistrationEntries: cacheEntries,
-	}, &cache.UpdateEntries{
-		Bundles:             bundles,
-		RegistrationEntries: storeEntries,
-	}, &taintedAuthorities{
-		X509: taintedX509Authorities,
-		JWT:  taintedJWTAuthorities,
-	}, nil
+			Bundles:             bundles,
+			RegistrationEntries: cacheEntries,
+		}, &cache.UpdateEntries{
+			Bundles:             bundles,
+			RegistrationEntries: storeEntries,
+		}, &taintedAuthorities{
+			X509: taintedX509Authorities,
+			JWT:  taintedJWTAuthorities,
+		}, nil
 }
 
 func newCSR(spiffeID spiffeid.ID, keyType workloadkey.KeyType) (crypto.Signer, []byte, error) {

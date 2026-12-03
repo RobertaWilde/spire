@@ -2440,6 +2440,7 @@ type mockAPIConfig struct {
 	km                      keymanager.KeyManager
 	getAuthorizedEntries    func(api *mockAPI, count int32, req *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error)
 	batchNewX509SVIDEntries func(api *mockAPI, count int32) []*common.RegistrationEntry
+	batchNewX509SVID        func(api *mockAPI, count int32, req *svidv1.BatchNewX509SVIDRequest) (*svidv1.BatchNewX509SVIDResponse, error)
 	batchNewWITSVID         func(api *mockAPI, count int32, req *svidv1.BatchNewWITSVIDRequest) (*svidv1.BatchNewWITSVIDResponse, error)
 	newJWTSVID              func(api *mockAPI, req *svidv1.NewJWTSVIDRequest) (*svidv1.NewJWTSVIDResponse, error)
 
@@ -2574,6 +2575,9 @@ func (h *mockAPI) SyncAuthorizedEntries(stream entryv1.Entry_SyncAuthorizedEntri
 
 func (h *mockAPI) BatchNewX509SVID(_ context.Context, req *svidv1.BatchNewX509SVIDRequest) (*svidv1.BatchNewX509SVIDResponse, error) {
 	count := h.batchNewX509SVIDCount.Add(1)
+	if h.c.batchNewX509SVID != nil {
+		return h.c.batchNewX509SVID(h, count, req)
+	}
 
 	var entries map[string]*common.RegistrationEntry
 	if h.c.batchNewX509SVIDEntries != nil {

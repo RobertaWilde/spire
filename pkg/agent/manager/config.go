@@ -167,6 +167,7 @@ func newManager(c *Config) *manager {
 
 		processedTaintedX509Authorities: make(map[string]struct{}),
 		processedTaintedJWTAuthorities:  make(map[string]struct{}),
+		rotationFailures:                make(map[string]SVIDRotationFailure),
 	}
 
 	return m
