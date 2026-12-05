@@ -499,6 +499,7 @@ func (s *Server) newEndpointsServer(ctx context.Context, catalog catalog.Catalog
 		AuthPolicyEngine:             authPolicyEngine,
 		BundleManager:                bundleManager,
 		AdminIDs:                     s.config.AdminIDs,
+		WorkloadMappingFile:          s.config.WorkloadMappingFile,
 		MaxAttestedNodeInfoStaleness: s.config.MaxAttestedNodeInfoStaleness,
 		AgentSpiffeIdAsSelector:      s.config.Experimental.AgentSpiffeIdAsSelector,
 		AllowNonconformingAgentIDs:   s.config.Experimental.AllowNonconformingAgentIDs,

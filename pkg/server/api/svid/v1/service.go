@@ -43,6 +43,15 @@ func RegisterService(s grpc.ServiceRegistrar, service *Service) {
 	svidv1.RegisterSVIDServer(s, service)
 }
 
+// IssuanceGuard is the optional selector-to-service-account-to-trust-domain
+// policy check executed before an SVID is signed. A nil guard disables the
+// check and preserves the default SPIRE behavior. A non-nil guard must return
+// an error to reject the issuance; the service maps it to a PermissionDenied
+// result/error and never reaches the CA.
+type IssuanceGuard interface {
+	AuthorizeWorkloadIssuance(ctx context.Context, selectors []*types.Selector, spiffeID *types.SPIFFEID) error
+}
+
 // Config is the service configuration
 type Config struct {
 	EntryFetcher api.AuthorizedEntryFetcher
@@ -51,6 +60,9 @@ type Config struct {
 	DataStore    datastore.DataStore
 	CATTL        time.Duration
 	Clock        clock.Clock
+	// IssuanceGuard, when set, validates the entry's selectors and SPIFFE
+	// subject against the workload mapping table before signing.
+	IssuanceGuard IssuanceGuard
 }
 
 // New creates a new SVID service
@@ -62,12 +74,13 @@ func New(config Config) *Service {
 		config.CATTL = credtemplate.DefaultX509CATTL
 	}
 	return &Service{
-		ca:    config.ServerCA,
-		ef:    config.EntryFetcher,
-		td:    config.TrustDomain,
-		ds:    config.DataStore,
-		caTTL: config.CATTL,
-		clock: config.Clock,
+		ca:            config.ServerCA,
+		ef:            config.EntryFetcher,
+		td:            config.TrustDomain,
+		ds:            config.DataStore,
+		caTTL:         config.CATTL,
+		clock:         config.Clock,
+		issuanceGuard: config.IssuanceGuard,
 	}
 }
 
@@ -82,6 +95,7 @@ type Service struct {
 	useLegacyDownstreamX509CATTL bool
 	caTTL                        time.Duration
 	clock                        clock.Clock
+	issuanceGuard                IssuanceGuard
 }
 
 func (s *Service) MintX509SVID(ctx context.Context, req *svidv1.MintX509SVIDRequest) (*svidv1.MintX509SVIDResponse, error) {
@@ -276,6 +290,16 @@ func (s *Service) findEntries(ctx context.Context, log logrus.FieldLogger, entri
 	return foundEntries, nil
 }
 
+// authorizeWorkloadIssuance runs the optional selector->service-account->trust
+// domain mapping guard against the entry's selector constraints and SPIFFE
+// subject. It is the last policy gate before the CA signs.
+func (s *Service) authorizeWorkloadIssuance(ctx context.Context, entry api.ReadOnlyEntry) error {
+	if s.issuanceGuard == nil {
+		return nil
+	}
+	return s.issuanceGuard.AuthorizeWorkloadIssuance(ctx, entry.GetSelectors(), entry.GetSpiffeId())
+}
+
 // newX509SVID creates an X509-SVID using data from registration entry and key from CSR
 func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDParams, entries map[string]api.ReadOnlyEntry) *svidv1.BatchNewX509SVIDResponse_Result {
 	log := rpccontext.Logger(ctx)
@@ -321,6 +345,12 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 		}
 	}
 	log = log.WithField(telemetry.SPIFFEID, spiffeID.String())
+
+	if err := s.authorizeWorkloadIssuance(ctx, entry); err != nil {
+		return &svidv1.BatchNewX509SVIDResponse_Result{
+			Status: commonapi.MakeStatus(log, codes.PermissionDenied, "workload selector-to-service-account mapping rejected issuance", err),
+		}
+	}
 
 	x509Svid, err := s.ca.SignWorkloadX509SVID(ctx, ca.WorkloadX509SVIDParams{
 		SPIFFEID:  spiffeID,
@@ -422,6 +452,10 @@ func (s *Service) NewJWTSVID(ctx context.Context, req *svidv1.NewJWTSVIDRequest)
 	entry, ok := entriesMap[req.EntryId]
 	if !ok {
 		return nil, commonapi.MakeErr(log, codes.NotFound, "entry not found or not authorized", nil)
+	}
+
+	if err := s.authorizeWorkloadIssuance(ctx, entry); err != nil {
+		return nil, commonapi.MakeErr(log, codes.PermissionDenied, "workload selector-to-service-account mapping rejected issuance", err)
 	}
 
 	var includeJTI bool
@@ -590,6 +624,12 @@ func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams
 	}
 
 	log = log.WithField(telemetry.SPIFFEID, spiffeID.String())
+
+	if err := s.authorizeWorkloadIssuance(ctx, entry); err != nil {
+		return &svidv1.BatchNewWITSVIDResponse_Result{
+			Status: commonapi.MakeStatus(log, codes.PermissionDenied, "workload selector-to-service-account mapping rejected issuance", err),
+		}
+	}
 
 	witSvid, err := s.ca.SignWorkloadWITSVID(ctx, ca.WorkloadWITSVIDParams{
 		SPIFFEID: spiffeID,

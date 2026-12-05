@@ -39,9 +39,11 @@ import (
 	"github.com/spiffe/spire/pkg/common/util"
 	"github.com/spiffe/spire/pkg/server/api"
 	"github.com/spiffe/spire/pkg/server/api/middleware"
+	svidservice "github.com/spiffe/spire/pkg/server/api/svid/v1"
 	"github.com/spiffe/spire/pkg/server/authpolicy"
 	"github.com/spiffe/spire/pkg/server/datastore"
 	"github.com/spiffe/spire/pkg/server/svid"
+	"github.com/spiffe/spire/pkg/server/workloadmapping"
 )
 
 const (
@@ -211,6 +213,21 @@ func New(ctx context.Context, c Config) (*Endpoints, error) {
 
 	bundleEndpointServer, certificateReloadTask := c.maybeMakeBundleEndpointServer()
 
+	// Optional selector -> service account -> trust domain mapping table.
+	// When no file is configured the guard stays a nil interface and the SVID
+	// service keeps its default behavior. A configured but unreadable/invalid
+	// table fails server startup rather than silently disabling the check.
+	var issuanceGuard svidservice.IssuanceGuard
+	if c.WorkloadMappingFile != "" {
+		guard, err := workloadmapping.LoadGuardFile(c.WorkloadMappingFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load workload selector mapping file %q: %w", c.WorkloadMappingFile, err)
+		}
+		c.Log.WithField("path", c.WorkloadMappingFile).
+			Info("Workload selector-to-service-account mapping enforcement enabled")
+		issuanceGuard = guard
+	}
+
 	return &Endpoints{
 		TCPAddr:                      c.TCPAddr,
 		LocalAddr:                    c.LocalAddr,
@@ -218,7 +235,7 @@ func New(ctx context.Context, c Config) (*Endpoints, error) {
 		TrustDomain:                  c.TrustDomain,
 		DataStore:                    ds,
 		BundleCache:                  bundle.NewCache(ds, c.Clock),
-		APIServers:                   c.makeAPIServers(ef),
+		APIServers:                   c.makeAPIServers(ef, issuanceGuard),
 		BundleEndpointServer:         bundleEndpointServer,
 		Log:                          c.Log,
 		Metrics:                      c.Metrics,

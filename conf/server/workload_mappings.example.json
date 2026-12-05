@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "id": "default-default",
+      "selectors": [
+        { "type": "k8s", "value": "ns:default" },
+        { "type": "k8s", "value": "sa:default" }
+      ],
+      "namespace": "default",
+      "service_account": "default",
+      "trust_domain": "example.org"
+    },
+    {
+      "id": "payments-api",
+      "selectors": [
+        { "type": "k8s", "value": "ns:payments" },
+        { "type": "k8s", "value": "sa:payments-api" },
+        { "type": "app", "value": "payments" }
+      ],
+      "namespace": "payments",
+      "service_account": "payments-api",
+      "trust_domain": "example.org"
+    },
+    {
+      "id": "team-a-admin",
+      "selectors": [
+        { "type": "k8s", "value": "ns:team-a" },
+        { "type": "k8s", "value": "sa:admin" }
+      ],
+      "namespace": "team-a",
+      "service_account": "admin",
+      "trust_domain": "example.org"
+    }
+  ]
+}

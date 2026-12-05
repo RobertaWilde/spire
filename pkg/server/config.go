@@ -137,6 +137,12 @@ type Config struct {
 	// X509-SVID, are granted admin rights.
 	AdminIDs []spiffeid.ID
 
+	// WorkloadMappingFile is the path to an optional JSON file containing the
+	// selector -> service account -> trust domain mapping table. When set,
+	// workload SVID issuance is validated against the table (selector
+	// intersection, namespace boundary and unique account) before signing.
+	WorkloadMappingFile string
+
 	// TLSPolicy determines the policy settings to apply to all TLS connections.
 	TLSPolicy tlspolicy.Policy
 

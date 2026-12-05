@@ -67,6 +67,13 @@ func (e *ReadOnlyEntry) GetAdditionalAttributes() *types.Entry_AdditionalAttribu
 	return e.entry.AdditionalAttributes
 }
 
+// GetSelectors returns the registration entry's workload selector constraints.
+// The returned slice is a copy of the slice header; the selector messages are
+// shared and must not be mutated by callers.
+func (e *ReadOnlyEntry) GetSelectors() []*types.Selector {
+	return slices.Clone(e.entry.Selectors)
+}
+
 // Manually clone the entry instead of using the protobuf helpers
 // since those are two times slower.
 func (e *ReadOnlyEntry) Clone(mask *types.EntryMask) *types.Entry {

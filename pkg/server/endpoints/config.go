@@ -49,6 +49,12 @@ type Config struct {
 	// The server's configured trust domain. Used for validation, server SVID, etc.
 	TrustDomain spiffeid.TrustDomain
 
+	// WorkloadMappingFile is an optional JSON file describing the
+	// selector -> service account -> trust domain mapping table. When set,
+	// the SVID service enforces the mapping intersection and namespace
+	// boundary before signing workload SVIDs. Empty disables the guard.
+	WorkloadMappingFile string
+
 	// Plugin catalog
 	Catalog catalog.Catalog
 
@@ -170,7 +176,7 @@ func (c *Config) maybeMakeBundleEndpointServer() (Server, func(context.Context) 
 	}), certificateReloadTask
 }
 
-func (c *Config) makeAPIServers(entryFetcher api.AuthorizedEntryFetcher) APIServers {
+func (c *Config) makeAPIServers(entryFetcher api.AuthorizedEntryFetcher, issuanceGuard svidv1.IssuanceGuard) APIServers {
 	ds := c.Catalog.GetDataStore()
 
 	return APIServers{
@@ -209,12 +215,13 @@ func (c *Config) makeAPIServers(entryFetcher api.AuthorizedEntryFetcher) APIServ
 			Log: c.RootLog,
 		}),
 		SVIDServer: svidv1.New(svidv1.Config{
-			CATTL:        c.CATTL,
-			Clock:        c.Clock,
-			TrustDomain:  c.TrustDomain,
-			EntryFetcher: entryFetcher,
-			ServerCA:     c.ServerCA,
-			DataStore:    ds,
+			CATTL:         c.CATTL,
+			Clock:         c.Clock,
+			TrustDomain:   c.TrustDomain,
+			EntryFetcher:  entryFetcher,
+			ServerCA:      c.ServerCA,
+			DataStore:     ds,
+			IssuanceGuard: issuanceGuard,
 		}),
 		TrustDomainServer: trustdomainv1.New(trustdomainv1.Config{
 			TrustDomain:     c.TrustDomain,

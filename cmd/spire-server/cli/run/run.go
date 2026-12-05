@@ -100,6 +100,7 @@ type serverConfig struct {
 	RateLimit                    rateLimitConfig      `hcl:"ratelimit" yaml:"ratelimit"`
 	SocketPath                   string               `hcl:"socket_path" yaml:"socket_path"`
 	TrustDomain                  string               `hcl:"trust_domain" yaml:"trust_domain"`
+	WorkloadMappingFile          string               `hcl:"workload_mapping_file" yaml:"workload_mapping_file"`
 	MaxAttestedNodeInfoStaleness *string              `hcl:"max_attested_node_info_staleness" yaml:"max_attested_node_info_staleness"`
 	TLSConfig                    *tlspolicy.TLSConfig `hcl:"tls_config" yaml:"tls_config"`
 	ConfigPath                   string               `yaml:"-"`
@@ -481,6 +482,8 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 	}
 	common_cli.WarnOnLongTrustDomainName(td, logger)
 	sc.TrustDomain = td
+
+	sc.WorkloadMappingFile = c.Server.WorkloadMappingFile
 
 	if c.Server.RateLimit.Attestation == nil {
 		c.Server.RateLimit.Attestation = &defaultRateLimit
